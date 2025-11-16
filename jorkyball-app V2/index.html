@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Jorkyball Club Manager</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+        .spinner { border: 3px solid #f3f3f3; border-top: 3px solid #900C2B; border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; margin: 0 auto; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .goal-btn { width: 36px; height: 36px; border-radius: 50%; border: none; cursor: pointer; font-weight: bold; color: white; transition: all 0.2s; }
+        .goal-btn:hover { transform: scale(1.1); }
+        .goal-btn:active { transform: scale(0.95); }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-firestore.js"></script>
+
+    <script>
+        // CONFIGURATION FIREBASE - REMPLACEZ PAR VOS VALEURS
+        const firebaseConfig = {
+            apiKey: "AIzaSyBwcCopP5iG819YWGU4CunJ70406RrssL0",
+            authDomain: "jorkyball-beaujolais-manager.firebaseapp.com",
+            projectId: "jorkyball-beaujolais-manager",
+            storageBucket: "jorkyball-beaujolais-manager.firebasestorage.app",
+            messagingSenderId: "695591984404",
+            appId: "1:695591984404:web:af4465f10d94a88de63601"
+        };
+
+        let app, auth, db;
+        if (typeof firebase !== 'undefined') {
+            app = firebase.initializeApp(firebaseConfig);
+            auth = firebase.auth();
+            db = firebase.firestore();
+        }
+
+        const colors = { primary: '#900C2B', secondary: '#295642', accent: '#3C3F9B', warning: '#d4ca0a', dark: '#131401' };
+        
+        let currentUser = null;
+        const state = {
+            activeView: 'login',
+            teams: [], players: [], competitions: [], matches: [],
+            editingEntity: null,
+            matchForm: {
+                teamId: '', competitionId: '', opponent: '', date: '', location: '', referee: '',
+                sets: Array(5).fill(null).map((_, i) => ({
+                    num: i + 1, defender: '', attacker: '',
+                    defenderGoals: [], attackerGoals: [],
+                    opponentDefenderGoals: [], opponentAttackerGoals: []
+                }))
+            },
+            loading: false
+        };
+
+        function setupListeners(userId) {
+            const userRef = db.collection('users').doc(userId);
+            userRef.collection('teams').onSnapshot(snap => { state.teams = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })); render(); });
+            userRef.collection('players').onSnapshot(snap => { state.players = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })); render(); });
+            userRef.collection('competitions').onSnapshot(snap => { state.competitions = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })); render(); });
+            userRef.collection('matches').onSnapshot(snap => { state.matches = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })); render(); });
+        }
+
+        auth.onAuthStateChanged(user => {
+            if (user) { currentUser = user; setupListeners(user.uid); state.activeView = 'dashboard'; render(); }
+        });
+
+        window.login = async function() {
+            const email = document.getElementById('email').value;
+            const password = document.getElementById('password').value;
+            if (!email || !password) return alert('Remplissez tous les champs');
+            state.loading = true; render();
+            try { await auth.signInWithEmailAndPassword(email, password); }
+            catch (error) { state.loading = false; render(); alert('Erreur: ' + error.message); }
+        };
+
+        window.signup = async function() {
+            const email = document.getElementById('email').value;
+            const password = document.getElementById('password').value;
+            if (!email || !password) return alert('Remplissez tous les champs');
+            if (password.length < 6) return alert('Minimum 6 caractères');
+            state.loading = true; render();
+            try {
+                const result = await auth.createUserWithEmailAndPassword(email, password);
+                await db.collection('users').doc(result.user.uid).set({ email, createdAt: new Date() });
+            } catch (error) { state.loading = false; render(); alert('Erreur: ' + error.message); }
+        };
+
+        window.logout = async function() {
+            await auth.signOut(); currentUser = null; state.activeView = 'login';
+            state.teams = []; state.players = []; state.competitions = []; state.matches = []; render();
+        };
+
+        async function saveEntity(collection, data, id = null) {
+            try {
+                const ref = db.collection('users').doc(currentUser.uid).collection(collection);
+                if (id) await ref.doc(id).update(data);
+                else await ref.add(data);
+                alert('Sauvegardé !'); // <--- C'EST CETTE LIGNE QU'IL FAUT SUPPRIMER
+            } catch (error) {
+                alert('Erreur: ' + error.message);
+            }
+        }
+
+        async function deleteEntity(collection, id) {
+            if (!confirm('Supprimer ?')) return;
+            try { await db.collection('users').doc(currentUser.uid).collection(collection).doc(id).delete(); }
+            catch (error) { alert('Erreur: ' + error.message); }
+        }
+
+        function editEntity(type, entity) {
+            state.editingEntity = { type, ...entity };
+            if (type === 'match') {
+                state.matchForm = entity;
+                state.activeView = 'match-form';
+            }
+            render();
+        }
+
+        function resetMatchForm() {
+            state.matchForm = {
+                teamId: '', competitionId: '', opponent: '', date: '', location: '', referee: '',
+                sets: Array(5).fill(null).map((_, i) => ({
+                    num: i + 1, defender: '', attacker: '',
+                    defenderGoals: [], attackerGoals: [],
+                    opponentDefenderGoals: [], opponentAttackerGoals: []
+                }))
+            };
+            state.editingEntity = null;
+        }
+
+        function addGoal(setIndex, field) {
+            if (state.matchForm.sets[setIndex][field].length < 7) {
+                state.matchForm.sets[setIndex][field].push(Date.now());
+                render();
+            }
+        }
+
+        function removeGoal(setIndex, field, goalIndex) {
+            state.matchForm.sets[setIndex][field].splice(goalIndex, 1);
+            render();
+        }
+
+        async function saveMatch() {
+            // AJOUT DU CHAINAGE OPTIONNEL POUR SÉCURISER L'ACCÈS À state.matchForm.sets
+            const validSets = (state.matchForm.sets || []).filter(s => s.defender && (s.defenderGoals?.length > 0 || s.attackerGoals?.length > 0));
+            if (validSets.length === 0) return alert('Renseignez au moins un set');
+
+            const processedMatch = {
+                ...state.matchForm,
+                sets: state.matchForm.sets.map(set => {
+                    const ourGoals = (set.defenderGoals?.length || 0) + (set.attackerGoals?.length || 0);
+                    const oppGoals = (set.opponentDefenderGoals?.length || 0) + (set.opponentAttackerGoals?.length || 0);
+                    return { ...set, ourScore: ourGoals, oppScore: oppGoals, won: ourGoals > oppGoals };
+                })
+            };
+
+            await saveEntity('matches', processedMatch, state.editingEntity?.id);
+            resetMatchForm();
+            state.activeView = 'matches';
+            render();
+        }
+
+        function calculateStats() {
+            const playerStats = {};
+            // SÉCURISATION: S'assurer que state.players est bien un tableau
+            (state.players || []).forEach(p => {
+                playerStats[`${p.firstName} ${p.lastName}`] = {
+                    matchesPlayed: 0, setsDefender: 0, setsAttacker: 0,
+                    setsWonDefender: 0, setsWonAttacker: 0,
+                    goalsDefender: 0, goalsAttacker: 0,
+                    goalsAgainstDefender: 0, goalsAgainstAttacker: 0
+                };
+            });
+
+            // SÉCURISATION: S'assurer que state.matches est bien un tableau
+            (state.matches || []).forEach(match => {
+                const playersInMatch = new Set();
+                // SÉCURISATION: S'assurer que match.sets est bien un tableau
+                (match.sets || []).forEach(set => {
+                    if (set.defender && playerStats[set.defender]) {
+                        playersInMatch.add(set.defender);
+                        playerStats[set.defender].setsDefender++;
+                        if (set.won) playerStats[set.defender].setsWonDefender++;
+                        playerStats[set.defender].goalsDefender += set.defenderGoals?.length || 0;
+                        playerStats[set.defender].goalsAgainstDefender += set.opponentDefenderGoals?.length || 0;
+                    }
+                    if (set.attacker && playerStats[set.attacker]) {
+                        playersInMatch.add(set.attacker);
+                        playerStats[set.attacker].setsAttacker++;
+                        if (set.won) playerStats[set.attacker].setsWonAttacker++;
+                        playerStats[set.attacker].goalsAttacker += set.attackerGoals?.length || 0;
+                        playerStats[set.attacker].goalsAgainstAttacker += set.opponentAttackerGoals?.length || 0;
+                    }
+                });
+                playersInMatch.forEach(p => playerStats[p].matchesPlayed++);
+            });
+
+            return Object.entries(playerStats).map(([name, data]) => {
+                const totalSets = data.setsDefender + data.setsAttacker;
+                const totalWon = data.setsWonDefender + data.setsWonAttacker;
+                const totalGoals = data.goalsDefender + data.goalsAttacker;
+                const totalAgainst = data.goalsAgainstDefender + data.goalsAgainstAttacker;
+
+                return {
+                    name, ...data, totalSets, totalWon, totalGoals, totalAgainst,
+                    ratio: totalSets > 0 ? (totalWon / totalSets).toFixed(2) : '0.00',
+                    ratioDefender: data.setsDefender > 0 ? (data.setsWonDefender / data.setsDefender).toFixed(2) : '0.00',
+                    ratioAttacker: data.setsAttacker > 0 ? (data.setsWonAttacker / data.setsAttacker).toFixed(2) : '0.00',
+                    avgGoalsDefender: data.setsDefender > 0 ? (data.goalsDefender / data.setsDefender).toFixed(1) : '0.0',
+                    avgGoalsAttacker: data.setsAttacker > 0 ? (data.goalsAttacker / data.setsAttacker).toFixed(1) : '0.0'
+                };
+            }).filter(p => p.totalSets > 0).sort((a, b) => parseFloat(b.ratio) - parseFloat(a.ratio));
+        }
+
+        function render() {
+            const root = document.getElementById('root');
+            
+            if (state.loading) {
+                root.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100vh;"><div class="spinner"></div></div>';
+                return;
+            }
+
+            if (state.activeView === 'login') {
+                root.innerHTML = `
+                    <div style="min-height:100vh;background:linear-gradient(135deg,${colors.primary},${colors.accent});display:flex;justify-content:center;align-items:center;padding:20px;">
+                        <div style="background:white;padding:48px;border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,0.3);max-width:400px;width:100%;">
+                            <h1 style="font-size:32px;font-weight:bold;text-align:center;margin-bottom:32px;color:${colors.dark};">🎯 Jorkyball Club</h1>
+                            <input type="email" id="email" placeholder="Email" style="width:100%;padding:12px;margin-bottom:16px;border:2px solid #e5e7eb;border-radius:8px;" onkeypress="if(event.key==='Enter')login()" />
+                            <input type="password" id="password" placeholder="Mot de passe (min 6)" style="width:100%;padding:12px;margin-bottom:24px;border:2px solid #e5e7eb;border-radius:8px;" onkeypress="if(event.key==='Enter')login()" />
+                            <button onclick="login()" style="width:100%;padding:14px;background:${colors.primary};color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;margin-bottom:12px;">Connexion</button>
+                            <button onclick="signup()" style="width:100%;padding:14px;background:${colors.secondary};color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">Créer un compte</button>
+                        </div>
+                    </div>
+                `;
+                return;
+            }
+
+            let content = '';
+            // RESTAURATION du mode de rendu normal (sans le try/catch visuel)
+            if (state.activeView === 'dashboard') content = renderDashboard();
+            else if (state.activeView === 'teams') content = renderTeams();
+            else if (state.activeView === 'players') content = renderPlayers();
+            else if (state.activeView === 'competitions') content = renderCompetitions();
+            else if (state.activeView === 'matches') content = renderMatches();
+            else if (state.activeView === 'match-form') content = renderMatchForm();
+            else if (state.activeView === 'statistics') content = renderStatistics();
+
+            root.innerHTML = `
+                <div style="min-height:100vh;background:#f8f9fa;">
+                    <div style="background:linear-gradient(135deg,${colors.primary},${colors.accent});box-shadow:0 4px 6px rgba(0,0,0,0.1);">
+                        <div style="max-width:1400px;margin:0 auto;padding:16px;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                                <h1 style="font-size:24px;font-weight:bold;color:white;">🎯 Jorkyball Club Manager</h1>
+                                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                    <button onclick="state.activeView='dashboard';render();" style="padding:8px 16px;background:${state.activeView==='dashboard'?'white':'rgba(255,255,255,0.2)'};color:${state.activeView==='dashboard'?colors.dark:'white'};border:none;border-radius:8px;cursor:pointer;">🏠</button>
+                                    <button onclick="logout()" style="padding:8px 16px;background:rgba(255,255,255,0.2);color:white;border:none;border-radius:8px;cursor:pointer;">🚪</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="max-width:1400px;margin:0 auto;padding:24px;">${content}</div>
+                </div>
+            `;
+        }
+
+        function renderDashboard() {
+            return `
+                <h2 style="font-size:32px;font-weight:bold;color:${colors.dark};margin-bottom:24px;">Tableau de bord</h2>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:24px;">
+                    ${[
+                        {val:state.teams.length,label:'Équipes',color:colors.primary,icon:'👥'},
+                        {val:state.players.length,label:'Joueurs',color:colors.secondary,icon:'🏃'},
+                        {val:state.competitions.length,label:'Compétitions',color:colors.accent,icon:'🏆'},
+                        {val:state.matches.length,label:'Matchs',color:colors.warning,icon:'📅'}
+                    ].map(s=>`
+                        <div style="background:white;padding:24px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,0.1);border-left:4px solid ${s.color};">
+                            <div style="font-size:48px;margin-bottom:8px;">${s.icon}</div>
+                            <div style="font-size:36px;font-weight:bold;color:${s.color};">${s.val}</div>
+                            <div style="font-size:14px;color:#6b7280;">${s.label}</div>
+                        </div>
+                    `).join('')}
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:16px;">
+                    ${[
+                        {view:'teams',icon:'👥',title:'Équipes'},
+                        {view:'players',icon:'🏃',title:'Joueurs'},
+                        {view:'competitions',icon:'🏆',title:'Compétitions'},
+                        {view:'matches',icon:'📅',title:'Matchs'},
+                        {view:'statistics',icon:'📊',title:'Statistiques'}
+                    ].map(i=>`
+                        <button onclick="state.activeView='${i.view}';render();" style="background:white;padding:24px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,0.1);border:none;cursor:pointer;text-align:left;transition:transform 0.2s;" onmouseover="this.style.transform='scale(1.05)'" onmouseout="this.style.transform='scale(1)'">
+                            <div style="font-size:48px;margin-bottom:12px;">${i.icon}</div>
+                            <h3 style="font-size:20px;font-weight:bold;">${i.title}</h3>
+                        </button>
+                    `).join('')}
+                </div>
+            `;
+        }
+
+        function renderTeams() {
+            return `
+                <div style="display:flex;justify-content:space-between;margin-bottom:24px;">
+                    <h2 style="font-size:32px;font-weight:bold;">👥 Équipes</h2>
+                    <button onclick="state.activeView='dashboard';render();" style="padding:8px 16px;background:#e5e7eb;border-radius:8px;border:none;cursor:pointer;">Retour</button>
+                </div>
+                <div style="background:white;padding:24px;border-radius:12px;margin-bottom:24px;">
+                    <h3 style="font-weight:bold;margin-bottom:16px;">${state.editingEntity?.type==='team'?'Modifier':'Ajouter'} une équipe</h3>
+                    <input type="text" id="teamName" placeholder="Nom *" value="${state.editingEntity?.name||''}" style="width:100%;padding:12px;margin-bottom:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                    <input type="text" id="teamDivision" placeholder="Division" value="${state.editingEntity?.division||''}" style="width:100%;padding:12px;margin-bottom:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                    <button onclick="saveEntity('teams',{name:document.getElementById('teamName').value,division:document.getElementById('teamDivision').value},'${state.editingEntity?.id||''}');state.editingEntity=null;render();" style="padding:10px 20px;background:${colors.primary};color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;">Enregistrer</button>
+                    ${state.editingEntity?`<button onclick="state.editingEntity=null;render();" style="padding:10px 20px;background:#e5e7eb;border:none;border-radius:8px;margin-left:8px;cursor:pointer;">Annuler</button>`:''}
+                </div>
+                <div style="display:grid;gap:16px;">
+                    ${state.teams.map(team=>`
+                        <div style="background:white;padding:16px;border-radius:12px;display:flex;justify-content:space-between;align-items:center;">
+                            <div><h4 style="font-weight:bold;font-size:18px;">${team.name}</h4><p style="color:#6b7280;font-size:14px;">${team.division||'-'}</p></div>
+                            <div style="display:flex;gap:8px;">
+                                <button onclick="editEntity('team',${JSON.stringify(team).replace(/"/g, '&quot;')})" style="padding:8px;background:${colors.accent};color:white;border:none;border-radius:6px;cursor:pointer;">✏️</button>
+                                <button onclick="deleteEntity('teams','${team.id}')" style="padding:8px;background:${colors.primary};color:white;border:none;border-radius:6px;cursor:pointer;">🗑️</button>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+        }
+
+        function renderPlayers() {
+            return `
+                <div style="display:flex;justify-content:space-between;margin-bottom:24px;">
+                    <h2 style="font-size:32px;font-weight:bold;">🏃 Joueurs</h2>
+                    <button onclick="state.activeView='dashboard';render();" style="padding:8px 16px;background:#e5e7eb;border-radius:8px;border:none;cursor:pointer;">Retour</button>
+                </div>
+                <div style="background:white;padding:24px;border-radius:12px;margin-bottom:24px;">
+                    <h3 style="font-weight:bold;margin-bottom:16px;">${state.editingEntity?.type==='player'?'Modifier':'Ajouter'} un joueur</h3>
+                    <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;">
+                        <input type="text" id="playerFirstName" placeholder="Prénom *" value="${state.editingEntity?.firstName||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="text" id="playerLastName" placeholder="Nom *" value="${state.editingEntity?.lastName||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <select id="playerPosition" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+                            <option value="Polyvalent" ${state.editingEntity?.preferredPosition==='Polyvalent'?'selected':''}>Polyvalent</option>
+                            <option value="Défenseur" ${state.editingEntity?.preferredPosition==='Défenseur'?'selected':''}>Défenseur</option>
+                            <option value="Attaquant" ${state.editingEntity?.preferredPosition==='Attaquant'?'selected':''}>Attaquant</option>
+                        </select>
+                        <select id="playerHand" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+                            <option value="Droitier" ${state.editingEntity?.hand==='Droitier'?'selected':''}>Droitier</option>
+                            <option value="Gaucher" ${state.editingEntity?.hand==='Gaucher'?'selected':''}>Gaucher</option>
+                            <option value="Ambidextre" ${state.editingEntity?.hand==='Ambidextre'?'selected':''}>Ambidextre</option>
+                        </select>
+                        <input type="number" id="playerHeight" placeholder="Taille (cm)" value="${state.editingEntity?.height||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="number" id="playerWeight" placeholder="Poids (kg)" value="${state.editingEntity?.weight||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="text" id="playerMotto" placeholder="Dicton" value="${state.editingEntity?.motto||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;grid-column:span 2;" />
+                    </div>
+                    <div style="margin-top:12px;"><label style="font-weight:600;margin-bottom:8px;display:block;">Équipes</label><div style="display:flex;flex-wrap:wrap;gap:8px;">
+                        ${state.teams.map(team=>`
+                            <label style="display:flex;align-items:center;gap:8px;padding:8px 12px;background:#f3f4f6;border-radius:8px;cursor:pointer;">
+                                <input type="checkbox" id="team-${team.id}" ${state.editingEntity?.teamIds?.includes(team.id)?'checked':''} />
+                                <span style="font-size:14px;">${team.name}</span>
+                            </label>
+                        `).join('')}
+                    </div></div>
+                    <button onclick="
+                        const teamIds = Array.from(document.querySelectorAll('[id^=team-]:checked')).map(cb=>cb.id.replace('team-',''));
+                        saveEntity('players',{
+                            firstName:document.getElementById('playerFirstName').value,
+                            lastName:document.getElementById('playerLastName').value,
+                            preferredPosition:document.getElementById('playerPosition').value,
+                            hand:document.getElementById('playerHand').value,
+                            height:document.getElementById('playerHeight').value,
+                            weight:document.getElementById('playerWeight').value,
+                            motto:document.getElementById('playerMotto').value,
+                            teamIds
+                        },'${state.editingEntity?.id||''}');
+                        state.editingEntity=null;render();
+                    " style="padding:10px 20px;background:${colors.secondary};color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;margin-top:16px;">Enregistrer</button>
+                    ${state.editingEntity?`<button onclick="state.editingEntity=null;render();" style="padding:10px 20px;background:#e5e7eb;border:none;border-radius:8px;margin-left:8px;cursor:pointer;">Annuler</button>`:''}
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px;">
+                    ${(state.players || []).map(player=>`
+                        <div style="background:white;padding:16px;border-radius:12px;">
+                            <div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:12px;">
+                                <div>
+                                    <h4 style="font-weight:bold;font-size:18px;">${player.firstName} ${player.lastName}</h4>
+                                    <p style="color:${colors.secondary};font-size:14px;">${player.preferredPosition} • ${player.hand}</p>
+                                    ${player.height&&player.weight?`<p style="color:#6b7280;font-size:12px;">${player.height}cm • ${player.weight}kg</p>`:''}
+                                </div>
+                                <div style="display:flex;gap:8px;">
+                                    <button onclick="editEntity('player',${JSON.stringify(player).replace(/"/g, '&quot;')})" style="padding:4px;background:${colors.accent};color:white;border:none;border-radius:6px;cursor:pointer;">✏️</button>
+                                    <button onclick="deleteEntity('players','${player.id}')" style="padding:4px;background:${colors.primary};color:white;border:none;border-radius:6px;cursor:pointer;">🗑️</button>
+                                </div>
+                            </div>
+                            ${player.motto?`<p style="font-style:italic;font-size:12px;color:#6b7280;margin-bottom:8px;">"${player.motto}"</p>`:''}
+                            <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                                ${(player.teamIds||[]).map(tid=>{
+                                    const team=state.teams.find(t=>t.id===tid);
+                                    return team?`<span style="font-size:12px;padding:4px 8px;background:#f3f4f6;border-radius:4px;">${team.name}</span>`:'';
+                                }).join('')}
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+        }
+
+        function renderCompetitions() {
+            return `
+                <div style="display:flex;justify-content:space-between;margin-bottom:24px;">
+                    <h2 style="font-size:32px;font-weight:bold;">🏆 Compétitions</h2>
+                    <button onclick="state.activeView='dashboard';render();" style="padding:8px 16px;background:#e5e7eb;border-radius:8px;border:none;cursor:pointer;">Retour</button>
+                </div>
+                <div style="background:white;padding:24px;border-radius:12px;margin-bottom:24px;">
+                    <h3 style="font-weight:bold;margin-bottom:16px;">${state.editingEntity?.type==='competition'?'Modifier':'Ajouter'} une compétition</h3>
+                    <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;">
+                        <input type="text" id="compName" placeholder="Nom de la compétition *" value="${state.editingEntity?.name||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="text" id="compSeason" placeholder="Saison (ex: 2024-2025)" value="${state.editingEntity?.season||''}" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                    </div>
+                    <button onclick="saveEntity('competitions',{name:document.getElementById('compName').value,season:document.getElementById('compSeason').value},'${state.editingEntity?.id||''}');state.editingEntity=null;render();" style="padding:10px 20px;background:${colors.accent};color:white;border:none;border-radius:8px;font-weight:bold;cursor:pointer;margin-top:16px;">Enregistrer</button>
+                    ${state.editingEntity?`<button onclick="state.editingEntity=null;render();" style="padding:10px 20px;background:#e5e7eb;border:none;border-radius:8px;margin-left:8px;cursor:pointer;">Annuler</button>`:''}
+                </div>
+                <div style="display:grid;gap:16px;">
+                    ${(state.competitions || []).map(comp=>`
+                        <div style="background:white;padding:16px;border-radius:12px;display:flex;justify-content:space-between;align-items:center;">
+                            <div><h4 style="font-weight:bold;font-size:18px;">${comp.name}</h4><p style="color:#6b7280;font-size:14px;">${comp.season||'-'}</p></div>
+                            <div style="display:flex;gap:8px;">
+                                <button onclick="editEntity('competition',${JSON.stringify(comp).replace(/"/g, '&quot;')})" style="padding:8px;background:${colors.accent};color:white;border:none;border-radius:6px;cursor:pointer;">✏️</button>
+                                <button onclick="deleteEntity('competitions','${comp.id}')" style="padding:8px;background:${colors.primary};color:white;border:none;border-radius:6px;cursor:pointer;">🗑️</button>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+        }
+
+        function renderMatches() {
+            return `
+                <div style="display:flex;justify-content:space-between;margin-bottom:24px;">
+                    <h2 style="font-size:32px;font-weight:bold;">📅 Matchs</h2>
+                    <div style="display:flex;gap:8px;">
+                        <button onclick="resetMatchForm();state.activeView='match-form';render();" style="padding:8px 16px;background:${colors.warning};color:white;border-radius:8px;border:none;cursor:pointer;font-weight:bold;">➕ Nouveau</button>
+                        <button onclick="state.activeView='dashboard';render();" style="padding:8px 16px;background:#e5e7eb;border-radius:8px;border:none;cursor:pointer;">Retour</button>
+                    </div>
+                </div>
+                ${(state.matches || []).length===0?`
+                    <div style="background:white;padding:48px;border-radius:12px;text-align:center;color:#6b7280;">
+                        <div style="font-size:64px;margin-bottom:16px;">📅</div>
+                        <p>Aucun match enregistré</p>
+                    </div>
+                `:`
+                    <div style="display:flex;flex-direction:column;gap:16px;">
+                        ${(state.matches || []).slice().reverse().map(match=>{
+                            const team=state.teams.find(t=>t.id===match.teamId);
+                            const comp=state.competitions.find(c=>c.id===match.competitionId);
+                            // SÉCURISATION
+                            const validSets=(match.sets || []).filter(s=>s.ourScore!==undefined);
+                            const setsWon=validSets.filter(s=>s.won).length;
+                            const setsLost=validSets.length-setsWon;
+                            const isWin=setsWon>setsLost;
+
+                            const matchData = JSON.stringify(match).replace(/"/g, '&quot;');
+                            
+                            return `
+                                <div style="background:white;padding:24px;border-radius:12px;border-left:4px solid ${isWin?colors.secondary:colors.primary};">
+                                    <div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:16px;">
+                                        <div>
+                                            <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
+                                                <h3 style="font-size:20px;font-weight:bold;">${team?.name||'Équipe'} vs ${match.opponent}</h3>
+                                                <span style="padding:6px 12px;border-radius:20px;font-weight:bold;background:${isWin?`${colors.secondary}20`:`${colors.primary}20`};color:${isWin?colors.secondary:colors.primary};">${setsWon} - ${setsLost}</span>
+                                            </div>
+                                            <div style="font-size:14px;color:#6b7280;">
+                                                ${comp?.name||'Compétition'} • ${match.date?new Date(match.date).toLocaleDateString('fr-FR'):''} ${match.location?`• 📍 ${match.location}`:''}
+                                            </div>
+                                        </div>
+                                        <div style="display:flex;gap:8px;">
+                                            <button onclick="editEntity('match',${matchData})" style="padding:8px;background:${colors.accent};color:white;border:none;border-radius:6px;cursor:pointer;">✏️</button>
+                                            <button onclick="deleteEntity('matches','${match.id}')" style="padding:8px;background:${colors.primary};color:white;border:none;border-radius:6px;cursor:pointer;">🗑️</button>
+                                        </div>
+                                    </div>
+                                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;">
+                                        ${validSets.map(set=>`
+                                            <div style="padding:12px;border-radius:8px;background:${set.won?`${colors.secondary}10`:`${colors.primary}10`};border:2px solid ${set.won?colors.secondary:colors.primary};">
+                                                <div style="font-weight:bold;text-align:center;margin-bottom:8px;">Set ${set.num}</div>
+                                                <div style="font-size:12px;margin-bottom:8px;">
+                                                    <div style="display:flex;align-items:center;gap:4px;">🛡️ <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${set.defender}</span></div>
+                                                    <div style="display:flex;align-items:center;gap:4px;">⚔️ <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${set.attacker||'-'}</span></div>
+                                                </div>
+                                                <div style="font-size:24px;font-weight:bold;text-align:center;color:${set.won?colors.secondary:colors.primary};">${set.ourScore} - ${set.oppScore}</div>
+                                                <div style="font-size:10px;text-align:center;color:#6b7280;margin-top:4px;">
+                                                    (${(set.defenderGoals?.length||0)}+${(set.attackerGoals?.length||0)}) vs (${(set.opponentDefenderGoals?.length||0)}+${(set.opponentAttackerGoals?.length||0)})
+                                                </div>
+                                            </div>
+                                        `).join('')}
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                `}
+            `;
+        }
+
+        function renderMatchForm() {
+            const teamPlayers = state.matchForm.teamId ? 
+                (state.players || []).filter(p=>p.teamIds&&p.teamIds.includes(state.matchForm.teamId)) : 
+                (state.players || []);
+
+            return `
+                <div style="display:flex;justify-content:space-between;margin-bottom:24px;">
+                    <h2 style="font-size:32px;font-weight:bold;">${state.editingEntity?'Modifier':'Nouveau'} Match</h2>
+                    <button onclick="resetMatchForm();state.activeView='matches';render();" style="padding:8px 16px;background:#e5e7eb;border-radius:8px;border:none;cursor:pointer;">Annuler</button>
+                </div>
+                <div style="background:white;padding:24px;border-radius:12px;margin-bottom:24px;">
+                    <h3 style="font-weight:bold;margin-bottom:16px;">Informations générales</h3>
+                    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
+                        <select onchange="state.matchForm.teamId=this.value;render();" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+                            <option value="">Équipe</option>
+                            ${(state.teams || []).map(t=>`<option value="${t.id}" ${state.matchForm.teamId===t.id?'selected':''}>${t.name}</option>`).join('')}
+                        </select>
+                        <select onchange="state.matchForm.competitionId=this.value" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+                            <option value="">Compétition</option>
+                            ${(state.competitions || []).map(c=>`<option value="${c.id}" ${state.matchForm.competitionId===c.id?'selected':''}>${c.name}</option>`).join('')}
+                        </select>
+                        <input type="text" placeholder="Adversaire" value="${state.matchForm.opponent}" oninput="state.matchForm.opponent=this.value" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="date" value="${state.matchForm.date}" oninput="state.matchForm.date=this.value" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="text" placeholder="Lieu" value="${state.matchForm.location}" oninput="state.matchForm.location=this.value" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                        <input type="text" placeholder="Arbitre" value="${state.matchForm.referee}" oninput="state.matchForm.referee=this.value" style="padding:12px;border:1px solid #e5e7eb;border-radius:8px;" />
+                    </div>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:16px;margin-bottom:24px;">
+                    ${(state.matchForm.sets || []).map((set,idx)=>{
+                        const ourScore=(set.defenderGoals?.length || 0)+(set.attackerGoals?.length || 0);
+                        const oppScore=(set.opponentDefenderGoals?.length || 0)+(set.opponentAttackerGoals?.length || 0);
+                        return `
+                            <div style="background:white;padding:24px;border-radius:12px;">
+                                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+                                    <h3 style="font-size:18px;font-weight:bold;">Set ${set.num}</h3>
+                                    ${ourScore>0&&oppScore>0?`
+                                        <span style="padding:6px 12px;border-radius:20px;font-weight:bold;background:${ourScore>oppScore?`${colors.secondary}20`:`${colors.primary}20`};color:${ourScore>oppScore?colors.secondary:colors.primary};">${ourScore} - ${oppScore}</span>
+                                    `:''}
+                                </div>
+                                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px;">
+                                    <div>
+                                        <label style="display:block;font-weight:600;margin-bottom:8px;">🛡️ Défenseur</label>
+                                        <select onchange="state.matchForm.sets[${idx}].defender=this.value;render();" style="width:100%;padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+                                            <option value="">-</option>
+                                            ${teamPlayers.map(p=>`<option value="${p.firstName} ${p.lastName}" ${set.defender===`${p.firstName} ${p.lastName}`?'selected':''}>${p.firstName} ${p.lastName}</option>`).join('')}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label style="display:block;font-weight:600;margin-bottom:8px;">⚔️ Attaquant</label>
+                                        <select onchange="state.matchForm.sets[${idx}].attacker=this.value;render();" style="width:100%;padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+                                            <option value="">-</option>
+                                            ${teamPlayers.map(p=>`<option value="${p.firstName} ${p.lastName}" ${set.attacker===`${p.firstName} ${p.lastName}`?'selected':''}>${p.firstName} ${p.lastName}</option>`).join('')}
+                                        </select>
+                                    </div>
+                                </div>
+                                <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                                    <div style="padding:16px;border-radius:8px;background:${colors.secondary}10;">
+                                        <h4 style="font-weight:600;margin-bottom:12px;color:${colors.secondary};">Nos buts</h4>
+                                        <div style="margin-bottom:12px;">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                                                <span style="font-size:14px;font-weight:500;">Défenseur (${set.defenderGoals?.length || 0}/7)</span>
+                                                <button onclick="addGoal(${idx},'defenderGoals')" ${set.defenderGoals?.length>=7?'disabled':''} class="goal-btn" style="background:${colors.accent};">+</button>
+                                            </div>
+                                            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                                                ${(set.defenderGoals || []).map((goal,gIdx)=>`
+                                                    <button onclick="removeGoal(${idx},'defenderGoals',${gIdx})" class="goal-btn" style="background:${colors.accent};">${gIdx+1}</button>
+                                                `).join('')}
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                                                <span style="font-size:14px;font-weight:500;">Attaquant (${set.attackerGoals?.length || 0}/7)</span>
+                                                <button onclick="addGoal(${idx},'attackerGoals')" ${set.attackerGoals?.length>=7?'disabled':''} class="goal-btn" style="background:${colors.warning};">+</button>
+                                            </div>
+                                            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                                                ${(set.attackerGoals || []).map((goal,gIdx)=>`
+                                                    <button onclick="removeGoal(${idx},'attackerGoals',${gIdx})" class="goal-btn" style="background:${colors.warning};">${gIdx+1}</button>
+                                                `).join('')}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div style="padding:16px;border-radius:8px;background:${colors.primary}10;">
+                                        <h4 style="font-weight:600;margin-bottom:12px;color:${colors.primary};">Buts adverses</h4>
+                                        <div style="margin-bottom:12px;">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                                                <span style="font-size:14px;font-weight:500;">Sur défenseur (${set.opponentDefenderGoals?.length || 0}/7)</span>
+                                                <button onclick="addGoal(${idx},'opponentDefenderGoals')" ${set.opponentDefenderGoals?.length>=7?'disabled':''} class="goal-btn" style="background:${colors.primary};">+</button>
+                                            </div>
+                                            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                                                ${(set.opponentDefenderGoals || []).map((goal,gIdx)=>`
+                                                    <button onclick="removeGoal(${idx},'opponentDefenderGoals',${gIdx})" class="goal-btn" style="background:${colors.primary};">${gIdx+1}</button>
+                                                `).join('')}
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                                                <span style="font-size:14px;font-weight:500;">Sur attaquant (${set.opponentAttackerGoals?.length || 0}/7)</span>
+                                                <button onclick="addGoal(${idx},'opponentAttackerGoals')" ${set.opponentAttackerGoals?.length>=7?'disabled':''} class="goal-btn" style="background:${colors.primary};">+</button>
+                                            </div>
+                                            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                                                ${(set.opponentAttackerGoals || []).map((goal,gIdx)=>`
+                                                    <button onclick="removeGoal(${idx},'opponentAttackerGoals',${gIdx})" class="goal-btn" style="background:${colors.primary};">${gIdx+1}</button>
+                                                `).join('')}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+                <button onclick="saveMatch()" style="width:100%;padding:16px;background:${colors.primary};color:white;border:none;border-radius:12px;font-size:18px;font-weight:bold;cursor:pointer;">${state.editingEntity?'Modifier':'Enregistrer'} le match</button>
+            `;
+        }
+
+        function renderStatistics() {
+            // AJOUT DU CHAINAGE OPTIONNEL POUR SÉCURISER L'ACCÈS
+            const stats = calculateStats();
+            const teamStats = {
+                matchesPlayed: (state.matches || []).length,
+                wins: (state.matches || []).filter(m => (m.sets || []).filter(s => s.won).length > (m.sets || []).filter(s => s.won === false).length).length,
+                totalGoalsFor: (state.matches || []).reduce((acc, m) => acc + (m.sets || []).reduce((a, s) => a + (s.defenderGoals?.length||0) + (s.attackerGoals?.length||0), 0), 0),
+                totalGoalsAgainst: (state.matches || []).reduce((acc, m) => acc + (m.sets || []).reduce((a, s) => a + (s.opponentDefenderGoals?.length||0) + (s.opponentAttackerGoals?.length||0), 0), 0)
+            };
+
+            return `
+                <div style="display:flex;justify-content:space-between;margin-bottom:24px;">
+                    <h2 style="font-size:32px;font-weight:bold;">📊 Statistiques</h2>
+                    <button onclick="state.activeView='dashboard';render();" style="padding:8px 16px;background:#e5e7eb;border-radius:8px;border:none;cursor:pointer;">Retour</button>
+                </div>
+                
+                <div style="background:linear-gradient(135deg,${colors.primary},${colors.accent});padding:24px;border-radius:12px;color:white;margin-bottom:24px;">
+                    <h3 style="font-size:20px;font-weight:bold;margin-bottom:16px;">Performance Équipe</h3>
+                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;">
+                        ${[
+                            {val:teamStats.matchesPlayed,label:'Matchs'},
+                            {val:teamStats.wins,label:'Victoires'},
+                            {val:teamStats.matchesPlayed>0?`${((teamStats.wins/teamStats.matchesPlayed)*100).toFixed(0)}%`:'0%',label:'% Victoires'},
+                            {val:teamStats.totalGoalsFor,label:'Buts marqués'},
+                            {val:teamStats.totalGoalsAgainst,label:'Buts encaissés'},
+                            {val:teamStats.totalGoalsFor-teamStats.totalGoalsAgainst>0?`+${teamStats.totalGoalsFor-teamStats.totalGoalsAgainst}`:teamStats.totalGoalsFor-teamStats.totalGoalsAgainst,label:'Différence'}
+                        ].map(s=>`
+                            <div style="background:rgba(255,255,255,0.2);padding:16px;border-radius:8px;text-align:center;">
+                                <div style="font-size:28px;font-weight:bold;">${s.val}</div>
+                                <div style="font-size:14px;opacity:0.9;">${s.label}</div>
+                            </div>
+                        `).join('')}
+                    </div>
+                </div>
+
+                ${(stats || []).length===0?`
+                    <div style="background:white;padding:48px;border-radius:12px;text-align:center;color:#6b7280;">
+                        <div style="font-size:64px;margin-bottom:16px;">📊</div>
+                        <p>Aucune statistique disponible</p>
+                        <p style="font-size:14px;margin-top:8px;">Enregistrez des matchs pour voir les statistiques</p>
+                    </div>
+                `:`
+                    <div style="background:white;padding:24px;border-radius:12px;margin-bottom:24px;">
+                        <h3 style="font-size:20px;font-weight:bold;margin-bottom:16px;">Classement des joueurs</h3>
+                        <div style="overflow-x:auto;">
+                            <table style="width:100%;border-collapse:collapse;">
+                                <thead style="background:#f3f4f6;">
+                                    <tr>
+                                        ${['#','Joueur','Sets','Ratio','🛡️ Ratio','⚔️ Ratio','Buts','Encaissés','Performance'].map(h=>`<th style="padding:12px;text-align:left;font-size:14px;">${h}</th>`).join('')}
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${(stats || []).map((player,idx)=>`
+                                        <tr style="border-bottom:1px solid #e5e7eb;">
+                                            <td style="padding:12px;font-weight:bold;">${idx+1}</td>
+                                            <td style="padding:12px;font-weight:600;">${player.name}</td>
+                                            <td style="padding:12px;">${player.totalSets}</td>
+                                            <td style="padding:12px;"><span style="font-weight:bold;padding:4px 8px;border-radius:4px;background:${parseFloat(player.ratio)>=0.5?`${colors.secondary}20`:`${colors.primary}20`};color:${parseFloat(player.ratio)>=0.5?colors.secondary:colors.primary};">${player.ratio}</span></td>
+                                            <td style="padding:12px;color:${colors.accent};font-weight:600;">${player.ratioDefender}</td>
+                                            <td style="padding:12px;color:${colors.warning};font-weight:600;">${player.ratioAttacker}</td>
+                                            <td style="padding:12px;font-weight:600;">${player.totalGoals}</td>
+                                            <td style="padding:12px;">${player.totalAgainst}</td>
+                                            <td style="padding:12px;">
+                                                ${parseFloat(player.ratioDefender)>parseFloat(player.ratioAttacker)+0.2?'🛡️ Défenseur':parseFloat(player.ratioAttacker)>parseFloat(player.ratioDefender)+0.2?'⚔️ Attaquant':'🔄 Polyvalent'}
+                                            </td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;">
+                        <div style="background:white;padding:24px;border-radius:12px;">
+                            <h3 style="font-size:18px;font-weight:bold;margin-bottom:16px;color:${colors.accent};">🛡️ Top Défenseurs</h3>
+                            <div style="display:flex;flex-direction:column;gap:12px;">
+                                ${stats.filter(p=>p.setsDefender>=3).sort((a,b)=>parseFloat(b.ratioDefender)-parseFloat(a.ratioDefender)).slice(0,5).map(player=>`
+                                    <div style="padding:12px;border-radius:8px;background:${colors.accent}10;display:flex;justify-content:space-between;align-items:center;">
+                                        <div>
+                                            <div style="font-weight:bold;">${player.name}</div>
+                                            <div style="font-size:14px;color:#6b7280;">${player.setsDefender} sets • ${player.goalsDefender} buts • ${player.avgGoalsDefender} moy/set</div>
+                                        </div>
+                                        <div style="font-size:24px;font-weight:bold;color:${colors.accent};">${player.ratioDefender}</div>
+                                    </div>
+                                `).join('')}
+                            </div>
+                        </div>
+
+                        <div style="background:white;padding:24px;border-radius:12px;">
+                            <h3 style="font-size:18px;font-weight:bold;margin-bottom:16px;color:${colors.warning};">⚔️ Top Attaquants</h3>
+                            <div style="display:flex;flex-direction:column;gap:12px;">
+                                ${stats.filter(p=>p.setsAttacker>=3).sort((a,b)=>parseFloat(b.ratioAttacker)-parseFloat(a.ratioAttacker)).slice(0,5).map(player=>`
+                                    <div style="padding:12px;border-radius:8px;background:${colors.warning}10;display:flex;justify-content:space-between;align-items:center;">
+                                        <div>
+                                            <div style="font-weight:bold;">${player.name}</div>
+                                            <div style="font-size:14px;color:#6b7280;">${player.setsAttacker} sets • ${player.goalsAttacker} buts • ${player.avgGoalsAttacker} moy/set</div>
+                                        </div>
+                                        <div style="font-size:24px;font-weight:bold;color:${colors.warning};">${player.ratioAttacker}</div>
+                                    </div>
+                                `).join('')}
+                            </div>
+                        </div>
+                    </div>
+                `}
+            `;
+        }
+
+        if (typeof firebase !== 'undefined' && auth) { render(); }
+    </script>
+</body>
+</html>
